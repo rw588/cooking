@@ -22,27 +22,39 @@ const store = {
 };
 const K = { plan: 'mise.plan.v1', hist: 'mise.history.v1', pantry: 'mise.pantry.v1', custom: 'mise.custom.v1', settings: 'mise.settings.v1' };
 
-function blankPlan(start, n) { return { start: start || todayISO(), days: Array.from({ length: n || 7 }, () => ({ t: '' })), extras: [], ticks: {} }; }
+function blankPlan(start, n) { return { start: start || todayISO(), days: Array.from({ length: n || 7 }, () => ({ t: '' })), extras: [], ticks: {}, prepTicks: {} }; }
+const SETTINGS_V = 2;
 function defaultSettings() {
   return {
-    people: 1, store: 'none',
+    v: SETTINGS_V, people: 1, store: 'none',
     homemade: Object.fromEntries(C.HOMEMADE.map(h => [h.id, h.def])),
     wholes: Object.fromEntries(C.WHOLES.map(w => [w.id, w.def])),
   };
 }
+function migrateSettings(raw) {
+  const d = defaultSettings();
+  const s = Object.assign({}, d, raw || {});
+  s.homemade = Object.assign({}, d.homemade, s.homemade);
+  s.wholes = Object.assign({}, d.wholes, s.wholes);
+  if (raw && (raw.v || 1) < 2) { // v2: whole ducks & fish, home-made beef & fish stock on by default
+    s.wholes.duck = true; s.wholes.fish = true; s.homemade.beefstock = true; s.homemade.fishstock = true;
+  }
+  s.v = SETTINGS_V;
+  return s;
+}
+// old category codes in saved custom dishes
+const OLD_CAT = { curry: 'stew', sharing: 'feast' };
 
 let plan = store.get(K.plan, null) || blankPlan();
 let history = store.get(K.hist, []);
 let pantry = store.get(K.pantry, {});
 let custom = store.get(K.custom, []);
-let settings = Object.assign(defaultSettings(), store.get(K.settings, {}));
-settings.homemade = Object.assign(defaultSettings().homemade, settings.homemade);
-settings.wholes = Object.assign(defaultSettings().wholes, settings.wholes);
-for (const o of custom) C.addDish(o);
+let settings = migrateSettings(store.get(K.settings, null));
+for (const o of custom) { o.cats = String(o.cats || 'main').split(/\s+/).map(c => OLD_CAT[c] || c).join(' '); C.addDish(o); }
 
 const ui = {
-  tab: 'plan', pane: 'browse', q: '', cat: '', cuis: new Set(), inSeason: false, quick: false, fresh: false, mine: false,
-  sort: 'best', seed: Math.random(), target: null, limit: 60, moods: new Set(), parsed: [], dlgId: null, dlgPor: 1,
+  tab: 'plan', pane: 'browse', q: '', cat: '', region: '', cuis: new Set(), prot: '', kit: '', inSeason: false, quick: false, fresh: false, mine: false,
+  sort: 'best', seed: Math.random(), target: null, limit: 60, moods: new Set(), parsed: [], dlgId: null, dlgPor: 1, nudge: null,
 };
 
 // ---------------------------------------------------------------- state
@@ -96,14 +108,16 @@ function isNarrow() { return window.matchMedia('(max-width: 900px)').matches; }
 function addToPlan(id, idx, opts) {
   let i = idx ?? targetIndex();
   if (i < 0) { plan.days.push({ t: '' }); i = plan.days.length - 1; }
+  const before = leftValue(computeNow());
   const prev = plan.days[i] || {};
   plan.days[i] = { t: 'cook', id, people: opts?.people ?? (prev.t === 'cook' ? prev.people : settings.people) ?? 1, extra: opts?.extra ?? (prev.t === 'cook' ? prev.extra : 0) ?? 0 };
   if (plan.days[i].extra > 0) autoLeftovers(i);
   const nf = firstFree(i);
   ui.target = nf >= 0 ? nf : null; ui.pinned = false;
+  makeNudge(id, before);
   save(); renderPlanSide(); renderResults();
   const d = C.DISH.get(id); const L = dayLabel(dateOf(i));
-  toast(`${d.name} → ${L.dow} ${L.dm}`);
+  toast(`${d.name} → ${L.dow} ${L.dm}${ui.nudge ? ' · it leaves some things to use up' : ''}`);
 }
 function autoLeftovers(i) {
   const n = plan.days[i].extra || 0;
@@ -119,7 +133,92 @@ function setRhythm(r) {
   });
   ui.target = firstFree(); save(); renderPlanSide(); renderResults();
 }
+
+// ---- leftovers-aware suggestions
+/* What a plan leaves over, weighted: by-products and spare cuts matter more than half a pack. */
+const LEFT_W = { made: 3, whole: 3, pack: 1 };
+function leftValue(res) {
+  const dayOf = new Map(res.cooks.map(c => [c.d.name, c.i]));
+  const m = new Map();
+  for (const l of res.left) {
+    const w = (LEFT_W[l.kind] || 1) * (l.ing.section === 'herbs' ? 0.3 : 1);
+    // a by-product only exists after the dish that makes it
+    const day = l.kind === 'made' ? Math.min(...l.from.map(f => dayOf.get(f)).filter(x => x != null), Infinity) : null;
+    m.set(l.key, { qty: l.qty, w, day: isFinite(day) ? day : null, kind: l.kind });
+  }
+  return m;
+}
+function leftGain(before, after, i) {
+  let g = 0;
+  for (const [k, b] of before) {
+    if (b.day != null && i <= b.day) continue;
+    const a = after.get(k);
+    g += b.w * (a ? Math.max(0, 1 - a.qty / b.qty) : 1);
+  }
+  return g;
+}
+function newLeftPenalty(before, after) { let p = 0; for (const [k, a] of after) if (!before.has(k)) p += a.w * 0.35; return p; }
+function slotDay(i) {
+  const s = plan.days[i];
+  return s && s.t === 'cook' ? { people: s.people || settings.people, extra: s.extra || 0 } : { people: settings.people, extra: 0 };
+}
+/* Dishes for night i that use up the most of what the rest of the plan leaves over. */
+function leftoverPicks(i, n, exclude) {
+  const baseDays = plan.days.slice();
+  if (i < baseDays.length) baseDays[i] = { t: '' };
+  const base = C.compute({ ...plan, days: baseDays }, cfg());
+  const before = leftValue(base);
+  if (![...before.entries()].some(([, v]) => v.w >= 1 && (v.day == null || v.day < i))) return [];
+  const ctx = ctxNow();
+  const cand = new Map();
+  for (const l of base.left) {
+    if (l.ing.section === 'herbs') continue;
+    for (const d of C.dishesUsing(l.key)) if (!ctx.planIds.has(d.id) && d.id !== exclude) cand.set(d.id, d);
+  }
+  const baseRows = new Set(base.rows.map(r => r.key));
+  const catN = {};
+  baseDays.forEach(x => { const dd = x.t === 'cook' && x.id && C.DISH.get(x.id); if (dd) dd.cats.forEach(c => { catN[c] = (catN[c] || 0) + 1; }); });
+  const nb = [baseDays[i - 1], baseDays[i + 1]].map(x => x && x.id && C.DISH.get(x.id)).filter(Boolean);
+  const pre = [...cand.values()]
+    .map(d => ({ d, s: C.scoreDish(d, ctx) + base.left.filter(l => d.uses.has(l.key)).reduce((a, l) => a + (LEFT_W[l.kind] || 1), 0) + filterBoost(d) }))
+    .sort((a, b) => b.s - a.s).slice(0, 30);
+  const slot = slotDay(i);
+  return pre.map(({ d }) => {
+    const days = baseDays.slice(); days[i] = { t: 'cook', id: d.id, people: slot.people, extra: slot.extra };
+    const r = C.compute({ ...plan, days }, cfg());
+    const after = leftValue(r);
+    const gain = leftGain(before, after, i);
+    const newRows = r.rows.filter(x => !baseRows.has(x.key)).length;
+    const used = [...before.keys()].filter(k => { const b = before.get(k), a = after.get(k); return (b.day == null || b.day < i) && (!a || a.qty < b.qty - 1e-6); });
+    const same = d.cats.reduce((a, c) => a + (catN[c] || 0), 0) * 0.6 + (nb.some(x => x.cats[0] === d.cats[0]) ? 1.2 : 0);
+    const s = gain * 2 - newRows * 0.2 - newLeftPenalty(before, after) - same + C.scoreDish(d, ctx) * 0.35 + filterBoost(d) + Math.random() * 0.5;
+    return { d, s, gain, used };
+  }).filter(x => x.gain >= 0.5).sort((a, b) => b.s - a.s).slice(0, n);
+}
+function makeNudge(id, before) {
+  const after = leftValue(computeNow());
+  const fresh = [...after.entries()].filter(([k, a]) => a.w >= 1 && (!before.has(k) || a.qty > before.get(k).qty + 1e-6)).map(([k]) => k);
+  if (!fresh.length) { ui.nudge = null; return; }
+  const ti = targetIndex();
+  const i = ti >= 0 ? ti : plan.days.length;
+  const picks = leftoverPicks(i, 3);
+  const res = computeNow();
+  const items = res.left.filter(l => fresh.includes(l.key)).map(l => `${leftQtyText(l)} ${l.key}`);
+  ui.nudge = { from: C.DISH.get(id).name, items, picks: picks.map(p => ({ id: p.d.id, used: p.used })) };
+}
+function filterBoost(d) {
+  let s = 0;
+  if (ui.cat && d.cats.includes(ui.cat)) s += 1;
+  if (ui.cuis.size && ui.cuis.has(d.cuisine)) s += 1.5;
+  else if (ui.region && d.region === ui.region) s += 1;
+  if (ui.prot && d.proteins.has(ui.prot)) s += 1;
+  if (ui.kit && d.methods.has(ui.kit)) s += 1;
+  return s;
+}
 function pickFor(i, exclude) {
+  // something that uses up what the plan leaves over comes first
+  const lp = leftoverPicks(i, 2, exclude);
+  if (lp.length && lp[0].gain >= 0.9) return lp[Math.random() < 0.75 || lp.length < 2 ? 0 : 1].d;
   const ctx = ctxNow();
   const res = computeNow();
   const leftKeys = res.left.filter(l => l.ing.section !== 'herbs').map(l => l.key);
@@ -131,10 +230,9 @@ function pickFor(i, exclude) {
     if (leftKeys.some(k => d.uses.has(k))) s += 1.2;
     if (d.effort === 3 && !L.wknd) s -= 1.5;
     if (d.effort === 3 && L.wknd) s += 0.5;
-    if (day && day.extra > 0 && d.cats.includes('curry')) s += 0.6;
+    if (day && day.extra > 0 && d.cats.some(c => c === 'stew' || c === 'soup')) s += 0.6;
     if (prevCat && d.cats[0] === prevCat) s -= 0.7;
-    if (ui.cat && d.cats.includes(ui.cat)) s += 1;
-    if (ui.cuis.size && ui.cuis.has(d.cuisine)) s += 1.5;
+    s += filterBoost(d);
     return { d, s };
   }).sort((a, b) => b.s - a.s);
   return scored.length ? scored[0].d : null;
@@ -143,14 +241,18 @@ function fillPlan() {
   let slots = plan.days.map((d, i) => (d.t === 'cook' && !d.id) ? i : -1).filter(i => i >= 0);
   if (!slots.length) slots = plan.days.map((d, i) => d.t === '' ? i : -1).filter(i => i >= 0);
   if (!slots.length) { toast('No empty days to fill — add a day or clear one'); return; }
+  let usedUp = 0;
   for (const i of slots) {
-    const d = pickFor(i);
+    const lp = leftoverPicks(i, 2);
+    let d;
+    if (lp.length && lp[0].gain >= 0.9) { d = lp[0].d; usedUp++; } else d = pickFor(i);
     if (!d) break;
     const prev = plan.days[i];
     plan.days[i] = { t: 'cook', id: d.id, people: prev.t === 'cook' ? prev.people : settings.people, extra: prev.t === 'cook' ? prev.extra || 0 : 0 };
   }
+  ui.nudge = null;
   ui.target = firstFree(); save(); renderPlanSide(); renderResults();
-  toast(`Filled ${slots.length} ${C.plural('night', slots.length)} — shake any you don't fancy`);
+  toast(`Filled ${slots.length} ${C.plural('night', slots.length)}${usedUp ? ` — ${usedUp} chosen to use up leftovers` : ''}. Shake any you don't fancy`);
 }
 function newWeek() {
   const end = addDays(plan.start, plan.days.length);
@@ -171,6 +273,9 @@ function filtered() {
   let list = C.DISHES.filter(d => {
     if (ui.cat && !d.cats.includes(ui.cat)) return false;
     if (ui.cuis.size && !ui.cuis.has(d.cuisine)) return false;
+    if (!ui.cuis.size && ui.region && d.region !== ui.region) return false;
+    if (ui.prot && !d.proteins.has(ui.prot)) return false;
+    if (ui.kit && !d.methods.has(ui.kit)) return false;
     if (ui.inSeason && !C.inSeason(d, ctx.month)) return false;
     if (ui.quick && d.effort > 1) return false;
     if (ui.fresh && (ctx.lastAgo.get(d.id) ?? 999) < 42) return false;
@@ -198,9 +303,19 @@ function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^=
 function renderChips() {
   $('#catChips').innerHTML = [['', 'All'], ...Object.entries(C.CATS)].map(([k, v]) =>
     `<button class="chip ${ui.cat === k ? 'on' : ''}" data-act="cat" data-k="${k}">${esc(v)}</button>`).join('');
-  $('#cuisChips').innerHTML = Object.entries(C.CUISINES).map(([k, v]) =>
-    `<button class="chip cz-chip ${ui.cuis.has(k) ? 'on' : ''}" style="--h:${C.CUISINE_HUE[k]}" data-act="cuis" data-k="${k}">${esc(v)}</button>`).join('') +
-    (ui.cuis.size ? `<button class="chip ghost" data-act="cuis-clear">clear</button>` : '');
+  const count = {};
+  for (const d of C.DISHES) { count[d.cuisine] = (count[d.cuisine] || 0) + 1; count[d.region] = (count[d.region] || 0) + 1; }
+  const regions = [...C.REGIONS.map(r => [r[0], r[1], r[2]]), ...(count.ww ? [['ww', 'Elsewhere', 280]] : [])];
+  $('#regionChips').innerHTML = `<button class="chip ${!ui.region ? 'on' : ''}" data-act="region" data-k="">Everywhere</button>` +
+    regions.map(([k, v, h]) => `<button class="chip cz-chip ${ui.region === k ? 'on' : ''}" style="--h:${h}" data-act="region" data-k="${k}">${esc(v)}</button>`).join('');
+  const cz = ui.region ? Object.keys(C.CUISINES).filter(k => C.CUISINE_REGION[k] === ui.region && count[k]) : [];
+  $('#cuisChips').innerHTML = cz.length > 1 ? cz.map(k =>
+    `<button class="chip cz-chip ${ui.cuis.has(k) ? 'on' : ''}" style="--h:${C.CUISINE_HUE[k]}" data-act="cuis" data-k="${k}">${esc(C.CUISINES[k])} <span class="n">${count[k]}</span></button>`).join('') +
+    (ui.cuis.size ? `<button class="chip ghost" data-act="cuis-clear">all of ${esc(C.REGION_LABEL[ui.region])}</button>` : '') : '';
+  $('#cuisChips').hidden = cz.length <= 1;
+  $('#fProt').innerHTML = `<option value="">Any main ingredient</option>` + Object.entries(C.PROTEINS).map(([k, v]) => `<option value="${k}" ${ui.prot === k ? 'selected' : ''}>${esc(v)}</option>`).join('');
+  $('#fKit').innerHTML = `<option value="">Any kit</option>` + Object.entries(C.METHODS).map(([k, v]) => `<option value="${k}" ${ui.kit === k ? 'selected' : ''}>${esc(v)}</option>`).join('');
+  $('#fProt').classList.toggle('set', !!ui.prot); $('#fKit').classList.toggle('set', !!ui.kit);
   const tg = [['inSeason', 'In season'], ['quick', 'Quick'], ['fresh', "Haven't had lately"]];
   if (custom.length) tg.push(['mine', 'My dishes']);
   $('#toggles').innerHTML = tg.map(([k, v]) => `<button class="chip tog ${ui[k] ? 'on' : ''}" data-act="tog" data-k="${k}">${esc(v)}</button>`).join('');
@@ -215,6 +330,7 @@ function renderResults() {
   const tl = ti >= 0 ? dayLabel(dateOf(ti)).dow : 'new day';
   let info = `${list.length} ${C.plural('dish', list.length)}`;
   if (ingKey) info = `Dishes using <b>${esc(ingKey)}</b> · ${list.length}`;
+  renderNudge();
   $('#resultsInfo').innerHTML = `<span>${info}</span><span class="tgt">Adding to: <b>${esc(ti >= 0 ? `${dayLabel(dateOf(ti)).dow} ${dayLabel(dateOf(ti)).dm}` : 'a new day')}</b></span>`;
   const m = ctx.month;
   const shown = list.slice(0, ui.limit);
@@ -235,6 +351,16 @@ function renderResults() {
     (!list.length ? `<div class="empty">Nothing matches. ${ui.q ? `Try the <button class="link" data-act="tab" data-tab="wild">Wildcard</button> to ask an AI for a dish using “${esc(ui.q)}”.` : ''}</div>` : '');
 }
 
+function renderNudge() {
+  const el = $('#nudge');
+  const n = ui.nudge;
+  if (!n || !n.picks.length) { el.innerHTML = ''; el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = `<div class="nudge-t"><b>${esc(n.from)}</b> leaves ${esc(n.items.join(', '))}. These would use it up:</div>
+    <div class="ideas">${n.picks.map(p => { const d = C.DISH.get(p.id); return d ? `<button class="idea" data-act="add" data-id="${d.id}" title="Uses ${esc(p.used.join(', '))}">+ ${esc(d.name)}</button>` : ''; }).join('')}</div>
+    <button class="x" data-act="nudge-close" aria-label="Dismiss">✕</button>`;
+}
+
 // ---------------------------------------------------------------- week panel
 function renderPlanSide() {
   const res = computeNow();
@@ -242,9 +368,13 @@ function renderPlanSide() {
   const alloc = C.allocLeftovers(plan.days);
   const ti = targetIndex();
   const today = todayISO();
+  const todoLine = t => `<li class="${plan.prepTicks[t.id] ? 'done' : ''}" data-act="prep-tick" data-id="${esc(t.id)}"><span class="box"></span>${esc(t.text)}</li>`;
+  const early = res.tasks.filter(t => t.day < 0);
   const rows = plan.days.map((day, i) => {
     const ds = dateOf(i), L = dayLabel(ds);
     const d = day.id ? C.DISH.get(day.id) : null;
+    const todos = res.tasks.filter(t => t.day === i);
+    const todoHtml = todos.length ? `<ul class="todos">${todos.map(todoLine).join('')}</ul>` : '';
     let body = '';
     if (day.t === 'cook' && d) {
       body = `<button class="dish-name" data-act="open" data-id="${d.id}">${esc(d.name)}</button>
@@ -267,7 +397,7 @@ function renderPlanSide() {
     }
     return `<li class="day t-${day.t || 'none'} ${i === ti ? 'target' : ''} ${ds < today ? 'past' : ''}" data-act="target" data-i="${i}">
       <div class="date"><b>${L.dow}</b><span>${L.dm}</span></div>
-      <div class="body">${body}</div>
+      <div class="body">${body}${todoHtml}</div>
       <div class="acts">
         <div class="seg">
           <button class="${day.t === 'cook' ? 'on' : ''}" data-act="type" data-i="${i}" data-t="cook" title="Cook">Cook</button>
@@ -298,9 +428,10 @@ function renderPlanSide() {
       <div class="wh-row rhythm">
         <button class="chip" data-act="rhythm" data-r="daily" title="Cook every night">Cook daily</button>
         <button class="chip" data-act="rhythm" data-r="alt" title="Cook 2 portions, leftovers the next night">Cook 2 · skip a day</button>
-        <button class="chip accent" data-act="fill" title="Fill empty cooking nights with seasonal, varied ideas">✦ Fill with ideas</button>
+        <button class="chip accent" data-act="fill" title="Fill the empty nights: first with dishes that use up what the plan leaves over (stock from a carcass, the other fillet, half a pack), then with seasonal, varied ideas">✦ Fill the gaps</button>
       </div>
     </div>
+    ${early.length ? `<div class="early"><b>Before ${esc(dayLabel(plan.start).dow)}</b><ul class="todos">${early.map(todoLine).join('')}</ul></div>` : ''}
     <ol class="days">${rows}</ol>
     <div class="week-sum">${sum}</div>
     <div class="week-actions">
@@ -314,6 +445,7 @@ function renderPlanSide() {
   const n = cooks.length;
   $('#weekCount').textContent = n ? n : '';
   updateListBadge(res);
+  updateTodoBadge(res);
 }
 function leftQtyText(l) {
   const u = l.ing.unit;
@@ -392,8 +524,8 @@ function renderList() {
       <form class="addx" data-form="extra"><input id="extraIn" placeholder="Add anything else… (kitchen roll, wine for friends)"><button>Add</button></form></section>`;
 
   const notes = [];
-  if (res.wholes.length) notes.push(...res.wholes.map(w => `<li><b>${w.n} ${esc(w.whole)}${w.n > 1 ? 's' : ''}</b> to joint: legs for ${esc(w.dishes.join(', '))}${w.spareBreasts ? ` · ${w.spareBreasts} ${w.id} ${C.plural('breast', w.spareBreasts)} spare` : ''}${w.spareLegs ? ` · ${w.spareLegs} ${C.plural('leg', w.spareLegs)} spare` : ''} · carcass → stock</li>`));
-  if (res.covered.length) notes.push(...mergeCovered(res.covered).map(c => `<li>Covered by your own cooking: <b>${esc(c.key)}</b>${c.qty ? ` (${esc(fmtAny(c.key, c.qty))})` : ''} from ${esc(c.from.join(', '))} → ${esc(c.dishes.join(', '))}</li>`));
+  if (res.wholes.length) notes.push(...res.wholes.map(w => `<li><b>${w.n} ${esc(C.plural(w.whole, w.n))}</b> to ${esc(w.verb.toLowerCase())}: ${w.parts.filter(p => p.used > 0).map(p => `${esc(p.label)} for ${esc(p.dishes.join(', '))}`).join('; ')}${w.parts.filter(p => p.spare > 0).map(p => ` · ${p.spare} spare ${esc(p.label)}`).join('')} · ${esc(w.bones)} → stock</li>`));
+  if (res.covered.length) notes.push(...mergeCovered(res.covered).map(c => `<li>Covered by your own cooking: <b>${esc(c.key)}</b>${c.qty ? ` (${esc(fmtAny(c.key, c.qty))})` : ''} from ${esc(c.from.join(', '))} → ${esc(c.dishes.join(', '))}${c.stretch ? ' <span class="muted">(slightly short — stretch the stock with a little water)</span>' : ''}</li>`));
   if (res.homemade.length) notes.push(`<li>Making yourself: ${res.homemade.map(h => `<b>${esc(h.key)}</b>${h.qty ? ' ' + esc(fmtAny(h.key, h.qty)) : ''}`).join(', ')} <span class="muted">(change in Settings)</span></li>`);
   if (res.fallbacks.length) notes.push(...res.fallbacks.map(f => `<li>No ${esc(f.key)} planned, so buying instead: ${esc(f.text)} <span class="muted">(for ${esc(f.dishes.join(', '))})</span></li>`));
 
@@ -430,7 +562,7 @@ function mergeCovered(cov) {
   const m = new Map();
   for (const c of cov) {
     const x = m.get(c.key) || { key: c.key, qty: 0, from: new Set(), dishes: new Set() };
-    x.qty += c.qty || 0; c.from.forEach(f => x.from.add(f)); c.dishes.forEach(d => x.dishes.add(d)); m.set(c.key, x);
+    x.qty += c.qty || 0; x.stretch = x.stretch || c.stretch; c.from.forEach(f => x.from.add(f)); c.dishes.forEach(d => x.dishes.add(d)); m.set(c.key, x);
   }
   return [...m.values()].map(x => ({ ...x, from: [...x.from], dishes: [...x.dishes] }));
 }
@@ -478,6 +610,57 @@ async function copyText(t) {
   }
 }
 
+// ---------------------------------------------------------------- to do
+const TODO_ICON = { soak: '💧', joint: '🔪', make: '🍲', note: '⏱' };
+function todoGroups(res) {
+  const by = new Map();
+  for (const t of res.tasks) { const k = Math.max(-1, t.day); if (!by.has(k)) by.set(k, []); by.get(k).push(t); }
+  return [...by.entries()].sort((a, b) => a[0] - b[0]).map(([k, list]) => {
+    const L = dayLabel(dateOf(Math.max(0, k)));
+    const cook = k >= 0 && plan.days[k] && plan.days[k].t === 'cook' && plan.days[k].id ? C.DISH.get(plan.days[k].id)?.name : '';
+    return { k, title: k < 0 ? `Before ${L.dow} ${L.dm}` : `${L.dow} ${L.dm}`, cook, list };
+  });
+}
+function updateTodoBadge(res) {
+  res = res || computeNow();
+  const n = res.tasks.filter(t => !plan.prepTicks[t.id]).length;
+  $('#todoCount').textContent = n || '';
+}
+function renderTodo() {
+  const res = computeNow();
+  const v = $('#view-todo');
+  if (!res.tasks.length) {
+    v.innerHTML = `<div class="empty big"><h2>Nothing to do ahead</h2><p>Stocks, soaking, marinating, filleting and jointing show up here once you plan dishes that need them.</p></div>`;
+    updateTodoBadge(res); return;
+  }
+  v.innerHTML = `
+    <div class="list-head">
+      <div><h2>Prep to do</h2><p class="muted">${rangeText()} · what to do on which day so each dinner is ready. Stocks, soaks and marinades go the day before.</p></div>
+      <div class="list-actions">
+        <button class="primary" data-act="todo-copy">Copy</button>
+        <button data-act="todo-whatsapp">WhatsApp</button>
+        <button data-act="todo-txt">Download .txt</button>
+      </div>
+    </div>
+    <div class="todo-days">${todoGroups(res).map(g => `<section class="sec"><h3>${esc(g.title)}${g.cook ? ` <span class="muted">· cooking ${esc(g.cook)}</span>` : ''}</h3>
+      <ul class="items">${g.list.map(t => `<li class="item ${plan.prepTicks[t.id] ? 'done' : ''}" data-act="prep-tick" data-id="${esc(t.id)}"><span class="box"></span>
+        <span class="nm">${TODO_ICON[t.kind] || ''} ${esc(t.text)}</span>${t.for.length && t.kind !== 'note' ? `<span class="sub">for ${esc(t.for.join(', '))}</span>` : ''}</li>`).join('')}</ul></section>`).join('')}</div>
+    <p class="muted small">Tap to tick off. Ticked items are left out when you copy or send.</p>`;
+  updateTodoBadge(res);
+}
+function todoText() {
+  const res = computeNow();
+  const out = [`📋 Prep · ${rangeText()}`, ''];
+  for (const g of todoGroups(res)) {
+    const live = g.list.filter(t => !plan.prepTicks[t.id]);
+    if (!live.length) continue;
+    out.push(g.title.toUpperCase() + (g.cook ? ` (${g.cook})` : ''));
+    live.forEach(t => out.push(`- ${t.text}`));
+    out.push('');
+  }
+  return out.join('\n').trim() + '\n';
+}
+
 // ---------------------------------------------------------------- cupboard
 function pantryState(key) { const ing = C.ING.get(key); return pantry[key] || (ing && ing.pantry) || 'buy'; }
 function buildCupboard() {
@@ -511,8 +694,11 @@ function buildWild() {
     <div class="wild-grid">
       <div class="wild-form">
         <label>Type <select id="wType"><option value="">Any dinner</option>${Object.entries(C.CATS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
-        <label>Cuisine <select id="wCuis"><option value="">Any of my cuisines</option><option value="new">One I haven't cooked lately</option>
-          ${Object.entries(C.CUISINES).filter(([k]) => k !== 'ww').map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}<option value="beyond">Somewhere new to me</option></select></label>
+        <label>Cuisine <select id="wCuis"><option value="">Anywhere in the world</option><option value="new">One I haven't cooked lately</option>
+          ${C.REGIONS.map(([rid, label, , list]) => `<optgroup label="${esc(label)}"><option value="r:${rid}">Anywhere in ${esc(label)}</option>${Object.entries(list).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</optgroup>`).join('')}
+          <option value="beyond">Somewhere I've never cooked</option></select></label>
+        <label>Main ingredient <select id="wProt"><option value="">Anything</option>${Object.entries(C.PROTEINS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
+        <label>Cooked with <select id="wKit"><option value="">Anything</option>${Object.entries(C.METHODS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
         <label>How many <select id="wN"><option>3</option><option>4</option><option>5</option></select></label>
         <div class="chips" id="wMoods">${MOODS.map(m => `<button class="chip tog" data-act="mood" data-m="${esc(m)}">${esc(m)}</button>`).join('')}</div>
         <label class="chk"><input type="checkbox" id="wLeft" checked> Use up this plan's leftovers</label>
@@ -529,17 +715,20 @@ function buildWild() {
     <textarea id="wReply" rows="8" placeholder="Paste the reply here: it should contain DISH: … INGREDIENTS: … END blocks"></textarea>
     <div class="btnrow"><button class="primary" data-act="w-parse">Read dishes</button></div>
     <div id="wOut" class="grid"></div>`;
-  ['wType', 'wCuis', 'wN', 'wLeft', 'wExtra'].forEach(id => $('#' + id).addEventListener('input', updatePrompt));
+  ['wType', 'wCuis', 'wN', 'wLeft', 'wExtra', 'wProt', 'wKit'].forEach(id => $('#' + id).addEventListener('input', updatePrompt));
   updatePrompt();
 }
 function buildPrompt() {
   const m = planMonth();
   const type = $('#wType').value, cu = $('#wCuis').value, n = $('#wN').value;
-  const typeTxt = type ? { soup: 'soup', curry: 'curry, stew or rice-dish', pasta: 'pasta or noodle', main: 'main-course', sharing: 'dumpling or sharing-style' }[type] + ' ' : '';
+  const typeTxt = type ? C.CATS[type].toLowerCase().replace(/&/g, 'or') + ' ' : '';
   const cuisList = Object.entries(C.CUISINES).filter(([k]) => k !== 'ww').map(([, v]) => v);
   const ctx = ctxNow();
-  let cuTxt = ` from any of these cuisines I love: ${cuisList.join(', ')}`;
-  if (cu === 'beyond') cuTxt = ' from a cuisine outside the ones I usually cook (' + cuisList.join(', ') + ') — surprise me';
+  let cuTxt = ' from anywhere in the world (home-style regional cooking welcome, not just the famous dishes)';
+  if (cu === 'beyond') {
+    const cooked = new Set(history.map(h => C.DISH.get(h.id)?.cuisine).filter(Boolean));
+    cuTxt = ' from a cuisine I have not cooked' + (cooked.size ? ` (I've recently cooked ${[...cooked].map(k => C.CUISINES[k]).join(', ')})` : '') + ' — surprise me';
+  } else if (cu.startsWith('r:')) cuTxt = ` from ${C.REGION_LABEL[cu.slice(2)]} (any country there; regional, home-style dishes welcome)`;
   else if (cu === 'new') {
     const recentC = new Set(history.filter(h => (ctx.lastAgo.get(h.id) ?? 999) < 45).map(h => C.DISH.get(h.id)?.cuisine).filter(Boolean));
     const fresh = Object.keys(C.CUISINES).filter(k => k !== 'ww' && !recentC.has(k)).map(k => C.CUISINES[k]);
@@ -550,6 +739,9 @@ function buildPrompt() {
   lines.push('');
   lines.push(`Suggest ${n} ${typeTxt}dinner ideas${cuTxt}.`);
   if (ui.moods.size) lines.push(`Mood: ${[...ui.moods].join(', ')}.`);
+  const wp = $('#wProt').value, wk = $('#wKit').value;
+  if (wp) lines.push(wp === 'veg' ? 'Vegetable-led, no meat or fish as the main event.' : `Built around ${C.PROTEINS[wp].toLowerCase()}. I buy whole birds and whole fish and joint/fillet them myself.`);
+  if (wk) lines.push({ hob: 'Hob only, no oven.', oven: 'Something that uses the oven.', cold: 'Served cold or no-cook.', sv: 'Something that makes good use of my sous vide.', pc: 'Something that suits my pressure cooker.', sc: 'Something for the slow cooker.', mx: 'Something that uses the stand mixer (doughs).', pm: 'Something using my pasta machine.', mg: 'Something using my meat grinder.', sr: 'Something using my sushi roller.' }[wk]);
   if ($('#wLeft').checked) {
     const left = computeNow().left.filter(l => l.ing.section !== 'herbs').map(l => `${leftQtyText(l)} ${l.key}`);
     if (left.length) lines.push(`I'll have these left over, so use some of them: ${left.join(', ')}.`);
@@ -564,8 +756,8 @@ function buildPrompt() {
   lines.push('Reply ONLY in this exact format, one block per dish. Quantities are for ONE portion, metric. Mark spices, sauces and oils as "cupboard".');
   lines.push('');
   lines.push(`DISH: <name>
-CUISINE: <one of: ${cuisList.join(', ')}, or the country>
-TYPE: <Soup | Curry, stew or rice | Pasta or noodles | Main | Dumplings or sharing>
+CUISINE: <the country or region>
+TYPE: <one or two of: ${Object.values(C.CATS).join(' | ')}>
 SEASON: <All year, or any of Spring, Summer, Autumn, Winter>
 EFFORT: <Quick | Evening | Project>
 WHY: <one line on why it's worth making>
@@ -586,20 +778,32 @@ function updatePrompt() {
   $('#wMoods').querySelectorAll('[data-m]').forEach(b => b.classList.toggle('on', ui.moods.has(b.dataset.m)));
 }
 const CUIS_SYN = [
+  [/irish|ireland/, 'ie'], [/british|english|scottish|welsh|scotland|wales/, 'gb'], [/portug|brazil/, 'pt'], [/czech|slovak|bohemia|moravia/, 'cz'],
+  [/hungar|magyar/, 'hu'], [/polish|poland/, 'pl'], [/ukrain|russia|belarus|baltic|lithuan|latvia|eston/, 'ua'],
+  [/serbia|croat|bosnia|sloven|montenegr|macedon|albania|bulgar|romania|balkan/, 'bk'], [/georgia|armenia|azerbaij|caucas/, 'ge'],
+  [/german|bavaria|swabia|alsace/, 'de'], [/swiss|switzerland/, 'ch'], [/belgi|dutch|netherland|flemish/, 'be'],
+  [/swed|norw|danish|denmark|finn|finland|nordic|scandinav|iceland/, 'nd'],
+  [/korea/, 'kr'], [/malays|singapor|penang|nyonya|peranakan/, 'my'], [/indonesia|bali|java|sumatra|padang/, 'id'], [/filipino|philippin/, 'ph'],
+  [/burm|myanmar/, 'mm'], [/pakistan|lahor|karachi|peshawar/, 'pk'], [/sri lanka|ceylon/, 'lk'], [/nepal|tibet|bhutan|himalaya/, 'np'],
+  [/nigeria|ghana|senegal|ivory|ivoir|west african|sierra leone|liberia|gambia|mali/, 'wa'], [/ethiopia|eritrea|kenya|tanzan|uganda|somal|swahili|east african/, 'et'],
+  [/south africa|cape malay|zimbab|mozambi|namib|botswana|zambia/, 'za'], [/mexic|oaxaca|yucat/, 'mx'],
+  [/jamaica|trinidad|cuba|caribbean|puerto ric|haiti|domini|barbad/, 'cb'], [/peru/, 'pe'],
+  [/argentin|colombia|venezuel|chile|uruguay|bolivia|ecuador|paraguay|south america/, 'sa'], [/american|usa|united states|cajun|creole|southern|texas|new england/, 'us'],
   [/lebanese|syrian|palestin|jordan|israeli|egypt|levant|arab|iraqi|yemen|saudi|gulf|middle/, 'me'], [/persian|iran/, 'ir'],
-  [/cameroon|congo|central african|gabon|chad/, 'caf'], [/british|english|scottish|welsh|irish/, 'gb'], [/basque|catalan|spanish|spain/, 'es'],
-  [/sichuan|cantonese|hunan|chinese|taiwan|china/, 'cn'], [/austria|viennese/, 'at'], [/turk|ottoman/, 'tr'], [/moroc|maghreb/, 'ma'],
-  [/indian|india|keral|goan|punjab|bengal|tamil/, 'in'], [/thai|isaan/, 'th'], [/japan/, 'jp'], [/vietnam/, 'vn'], [/greek|greece|cretan/, 'gr'],
-  [/french|franc|provenc|lyon|alsace|breton/, 'fr'], [/ital|sicil|roman|tuscan|neapol|sardin|venet|puglia/, 'it'],
+  [/cameroon|congo|central african|gabon|chad/, 'caf'], [/basque|catalan|spanish|spain|andalu|galicia/, 'es'],
+  [/sichuan|cantonese|hunan|chinese|taiwan|china|yunnan|shanghai/, 'cn'], [/austria|viennese|tyrol/, 'at'], [/turk|ottoman|anatolia/, 'tr'], [/moroc|maghreb|tunisia|algeria|libya/, 'ma'],
+  [/indian|india|keral|goan|punjab|bengal|tamil|gujarat|rajasthan|hyderabad/, 'in'], [/thai|isaan/, 'th'], [/japan/, 'jp'], [/vietnam/, 'vn'], [/greek|greece|cretan|cypr/, 'gr'],
+  [/french|franc|provenc|lyon|breton|burgund|normand/, 'fr'], [/ital|sicil|roman|tuscan|neapol|sardin|venet|puglia|ligur|piedmont/, 'it'],
 ];
 function matchCuisine(v) { const n = C.norm(v); for (const [re, k] of CUIS_SYN) if (re.test(n)) return k; return 'ww'; }
 function matchCats(v) {
   const n = C.norm(v), c = [];
-  if (/soup|broth/.test(n)) c.push('soup');
-  if (/curry|stew|rice|braise|tagine|khoresh/.test(n)) c.push('curry');
-  if (/pasta|noodle/.test(n)) c.push('pasta');
-  if (/dumpling|sharing|mezze|tapas/.test(n)) c.push('sharing');
-  if (/main/.test(n) || !c.length) c.push('main');
+  const R = [['soup', /soup|broth/], ['stew', /curry|curries|stew|braise|tagine|khoresh/], ['rice', /rice|risotto|paella|pilaf|pilau|biryani/],
+    ['pasta', /pasta|noodle/], ['pizza', /pizza|flatbread|flammkuchen|tarte flamb/], ['dumpling', /dumpling/], ['pie', /pie|bake|gratin/],
+    ['roast', /roast/], ['grill', /grill|kebab|steak|bbq|barbecue/], ['wok', /stir|wok/], ['fried', /fried|crisp/], ['salad', /salad|bowl/],
+    ['wrap', /wrap|bun|taco|sandwich/], ['eggs', /egg|pancake|omelette/], ['feast', /sharing|feast|mezze|tapas/]];
+  for (const [k, re] of R) if (re.test(n)) c.push(k);
+  if (!c.length) c.push('main');
   return c.join(' ');
 }
 function matchSeasons(v) {
@@ -708,8 +912,8 @@ function renderSettings() {
       <section class="sec"><h3>I make these myself</h3>
         <p class="muted small">The list buys the raw ingredients instead, e.g. flour and eggs rather than fresh pasta.</p>
         ${C.HOMEMADE.map(h => `<label class="chk"><input type="checkbox" data-hm="${h.id}" ${settings.homemade[h.id] ? 'checked' : ''}> ${esc(h.label)}</label>`).join('')}
-        <h3>Whole birds</h3>
-        <p class="muted small">Recipes that need legs, thighs or breasts get a whole bird instead. The spare cuts and the carcass show up as leftovers to use.</p>
+        <h3>Whole birds &amp; fish</h3>
+        <p class="muted small">Recipes that need legs, thighs, breasts or white fish fillets get the whole bird or fish instead. Spare cuts and the bones show up as leftovers, and the carcass or frame feeds your home-made stock. The To do tab says when to joint, fillet and make stock.</p>
         ${C.WHOLES.map(w => `<label class="chk"><input type="checkbox" data-wh="${w.id}" ${settings.wholes[w.id] ? 'checked' : ''}> ${esc(w.label)}</label>`).join('')}
         <h3>Default</h3>
         <span class="st"><span class="lbl">people eating</span><button data-act="def-people" data-d="-1">−</button><b>${settings.people}</b><button data-act="def-people" data-d="1">+</button></span>
@@ -767,14 +971,15 @@ function renderDialog() {
   const la = lastAgoText(d.id, ctx);
   const q = enc(d.name + ' recipe');
   $('#dlg').innerHTML = `<div class="dlg">
-    <header><div>${cuisChip(d.cuisine)} <span class="muted">${d.cats.map(c => esc(C.CATS[c])).join(' · ')}</span><h2>${esc(d.name)}</h2></div>
+    <header><div>${cuisChip(d.cuisine)} <span class="muted">${esc(C.REGION_LABEL[d.region] || '')} · ${d.cats.map(c => esc(C.CATS[c])).join(' · ')}</span><h2>${esc(d.name)}</h2></div>
       <button class="x big" data-act="close-dlg" aria-label="Close">✕</button></header>
     ${d.why ? `<p class="why">${esc(d.why)}</p>` : ''}
     ${d.note ? `<p class="note"><b>Prep ahead:</b> ${esc(d.note)}</p>` : ''}
     <div class="facts">
       <span><b>Season</b> ${d.seasonList.map(s => C.SEASON_LABEL[s]).join(', ')}</span>
       <span><b>Effort</b> ${C.EFFORT[d.effort]}</span>
-      ${d.kitList.length ? `<span><b>Kit</b> ${d.kitList.map(k => C.KIT[k]).join(', ')}</span>` : ''}
+      <span><b>Cooked with</b> ${[...d.methods].map(k => C.METHODS[k]).join(', ')}</span>
+      <span><b>Main</b> ${[...d.proteins].map(k => C.PROTEINS[k]).join(', ')}</span>
       <span><b>Last had</b> ${la ? la.replace('had ', '') : 'never'}</span>
     </div>
     <div class="por"><span class="st"><span class="lbl">portions</span><button data-act="dlg-por" data-d="-1">−</button><b>${por}</b><button data-act="dlg-por" data-d="1">+</button></span></div>
@@ -814,10 +1019,10 @@ function importFile(file) {
         for (const c of custom) C.removeDish(c.id);
         custom = []; mergeCustom(o.custom);
         plan = o.plan || plan; history = o.history || []; pantry = o.pantry || {};
-        settings = Object.assign(defaultSettings(), o.settings || {});
+        settings = migrateSettings(o.settings);
         toast('Backup restored');
       }
-      plan.extras = plan.extras || []; plan.ticks = plan.ticks || {};
+      plan.extras = plan.extras || []; plan.ticks = plan.ticks || {}; plan.prepTicks = plan.prepTicks || {};
       ui.target = null; save(); renderAll();
     } catch (e) { alert('Could not read that file: ' + e.message); }
   };
@@ -830,6 +1035,7 @@ function setTab(t) {
   document.querySelectorAll('[data-tab]').forEach(b => { if (b.closest('.tabs')) b.classList.toggle('on', b.dataset.tab === t); });
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + t));
   if (t === 'list') renderList();
+  if (t === 'todo') renderTodo();
   if (t === 'cupboard') renderCupboard();
   if (t === 'wild') { if (!$('#wPrompt')) buildWild(); else updatePrompt(); }
   if (t === 'settings') renderSettings();
@@ -861,6 +1067,9 @@ document.addEventListener('click', e => {
     case 'cat': ui.cat = el.dataset.k; ui.limit = 60; renderChips(); renderResults(); break;
     case 'cuis': { const k = el.dataset.k; ui.cuis.has(k) ? ui.cuis.delete(k) : ui.cuis.add(k); ui.limit = 60; renderChips(); renderResults(); break; }
     case 'cuis-clear': ui.cuis.clear(); renderChips(); renderResults(); break;
+    case 'region': ui.region = ui.region === el.dataset.k ? '' : el.dataset.k; ui.cuis.clear(); ui.limit = 60; renderChips(); renderResults(); break;
+    case 'nudge-close': ui.nudge = null; renderNudge(); break;
+    case 'fill-left': fillPlan(); break;
     case 'tog': ui[el.dataset.k] = !ui[el.dataset.k]; renderChips(); renderResults(); break;
     case 'q': ui.q = el.dataset.q; $('#q').value = ui.q; renderResults(); if (isNarrow()) setPane('browse'); break;
     case 'more': ui.limit += 60; renderResults(); break;
@@ -902,6 +1111,10 @@ document.addEventListener('click', e => {
     case 'tick-extra': plan.extras[i].done = !plan.extras[i].done; save(); el.classList.toggle('done'); updateListBadge(); break;
     case 'del-extra': e.stopPropagation(); plan.extras.splice(i, 1); save(); renderList(); break;
     case 'copy': copyText(listText()); break;
+    case 'prep-tick': e.stopPropagation(); plan.prepTicks[el.dataset.id] = !plan.prepTicks[el.dataset.id]; save(); el.classList.toggle('done'); updateTodoBadge(); break;
+    case 'todo-copy': copyText(todoText()); break;
+    case 'todo-whatsapp': window.open('https://wa.me/?text=' + enc(todoText()), '_blank', 'noopener'); break;
+    case 'todo-txt': download(`prep-${plan.start}.txt`, todoText()); break;
     case 'whatsapp': window.open('https://wa.me/?text=' + enc(listText()), '_blank', 'noopener'); break;
     case 'share': navigator.share({ title: 'Shopping list', text: listText() }).catch(() => {}); break;
     case 'txt': download(`shopping-${plan.start}.txt`, listText()); break;
@@ -944,9 +1157,10 @@ document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'startDate' && t.value) { plan.start = t.value; save(); renderChips(); renderPlanSide(); renderResults(); }
   else if (t.id === 'storeSel') { settings.store = t.value; save(); renderList(); }
+  else if (t.id === 'fProt' || t.id === 'fKit') { ui[t.id === 'fProt' ? 'prot' : 'kit'] = t.value; ui.limit = 60; renderChips(); renderResults(); }
   else if (t.id === 'sort') { ui.sort = t.value; if (t.value === 'random') ui.seed = Math.random(); renderResults(); }
-  else if (t.dataset.hm) { settings.homemade[t.dataset.hm] = t.checked; save(); updateListBadge(); }
-  else if (t.dataset.wh) { settings.wholes[t.dataset.wh] = t.checked; save(); updateListBadge(); }
+  else if (t.dataset.hm) { settings.homemade[t.dataset.hm] = t.checked; save(); updateListBadge(); updateTodoBadge(); }
+  else if (t.dataset.wh) { settings.wholes[t.dataset.wh] = t.checked; save(); updateListBadge(); updateTodoBadge(); }
   else if (t.id === 'fileIn' && t.files[0]) { importFile(t.files[0]); t.value = ''; }
 });
 document.addEventListener('submit', e => {
@@ -966,7 +1180,7 @@ document.addEventListener('keydown', e => {
 $('#dlg').addEventListener('click', e => { if (e.target === $('#dlg')) $('#dlg').close(); });
 
 // ---------------------------------------------------------------- boot
-plan.extras = plan.extras || []; plan.ticks = plan.ticks || {};
+plan.extras = plan.extras || []; plan.ticks = plan.ticks || {}; plan.prepTicks = plan.prepTicks || {};
 save();
 setPane(isNarrow() && plan.days.some(d => d.t) ? 'week' : 'browse');
 renderAll();

@@ -2,14 +2,37 @@
 (function (G) {
 'use strict';
 
-const CUISINES = {
-  gb: 'British', fr: 'French', it: 'Italian', es: 'Spanish', at: 'Austrian', gr: 'Greek',
-  tr: 'Turkish', ma: 'Moroccan', me: 'Middle Eastern', ir: 'Iranian', cn: 'Chinese',
-  in: 'Indian', th: 'Thai', jp: 'Japanese', vn: 'Vietnamese', caf: 'Central African', ww: 'Wider world'
+/* Cuisines, grouped into regions. Hues are spread within each region so neighbours look related. */
+const REGIONS = [
+  ['brit', 'British Isles', 215, { gb: 'British', ie: 'Irish' }],
+  ['weu', 'Western Europe', 250, { fr: 'French', it: 'Italian', es: 'Spanish', pt: 'Portuguese', de: 'German', at: 'Austrian', ch: 'Swiss', be: 'Belgian & Dutch', nd: 'Nordic' }],
+  ['eeu', 'Central & Eastern Europe', 290, { cz: 'Czech & Slovak', hu: 'Hungarian', pl: 'Polish', ua: 'Ukrainian & Russian', bk: 'Balkan', gr: 'Greek', ge: 'Georgian' }],
+  ['mena', 'Middle East & North Africa', 35, { tr: 'Turkish', me: 'Levantine & Arab', ir: 'Persian', ma: 'Moroccan & Maghreb' }],
+  ['sas', 'South Asia', 15, { in: 'Indian', pk: 'Pakistani', lk: 'Sri Lankan', np: 'Nepali & Himalayan' }],
+  ['eas', 'East Asia', 345, { cn: 'Chinese', jp: 'Japanese', kr: 'Korean' }],
+  ['sea', 'Southeast Asia', 120, { th: 'Thai', vn: 'Vietnamese', my: 'Malaysian & Singaporean', id: 'Indonesian', ph: 'Filipino', mm: 'Burmese' }],
+  ['afr', 'Africa', 60, { wa: 'West African', caf: 'Central African', et: 'Ethiopian & East African', za: 'Southern African' }],
+  ['ame', 'The Americas', 175, { us: 'American', mx: 'Mexican', cb: 'Caribbean', pe: 'Peruvian', sa: 'South American' }],
+];
+const CUISINES = {}, CUISINE_HUE = {}, CUISINE_REGION = {};
+for (const [rid, , hue, list] of REGIONS) {
+  const ks = Object.keys(list);
+  ks.forEach((k, i) => { CUISINES[k] = list[k]; CUISINE_REGION[k] = rid; CUISINE_HUE[k] = Math.round(hue - 18 + (ks.length > 1 ? 36 * i / (ks.length - 1) : 18) + 360) % 360; });
+}
+CUISINES.ww = 'Elsewhere'; CUISINE_REGION.ww = 'ww'; CUISINE_HUE.ww = 280;
+const REGION_LABEL = Object.fromEntries(REGIONS.map(r => [r[0], r[1]]));
+
+/* Base meal types: things that are roughly the same to shop for and cook. */
+const CATS = {
+  soup: 'Soups & broths', stew: 'Curries & stews', rice: 'Rice dishes', pasta: 'Pasta & noodles', pizza: 'Pizza & flatbreads',
+  dumpling: 'Dumplings', pie: 'Pies, bakes & gratins', roast: 'Roasts', grill: 'Grills, kebabs & steaks', wok: 'Stir-fries',
+  fried: 'Fried & crispy', salad: 'Salads & bowls', wrap: 'Wraps, buns & tacos', eggs: 'Eggs & pancakes', feast: 'Sharing & feasts', main: 'Other mains',
 };
-const CUISINE_HUE = { gb: 215, fr: 250, it: 140, es: 20, at: 0, gr: 200, tr: 350, ma: 30, me: 45, ir: 170, cn: 5, in: 35, th: 100, jp: 330, vn: 160, caf: 60, ww: 280 };
-const CATS = { soup: 'Soups', curry: 'Curries, stews & rice', pasta: 'Pasta & noodles', main: 'Mains', sharing: 'Dumplings & sharing' };
-const CAT_ALIAS = { noodle: 'pasta', noodles: 'pasta', dumpling: 'sharing', dumplings: 'sharing', stew: 'curry', rice: 'curry', mains: 'main' };
+const CAT_ALIAS = {
+  curry: 'stew', curries: 'stew', stews: 'stew', braise: 'stew', sharing: 'feast', noodle: 'pasta', noodles: 'pasta', dumplings: 'dumpling',
+  mains: 'main', flatbread: 'pizza', bake: 'pie', bakes: 'pie', gratin: 'pie', kebab: 'grill', bbq: 'grill', stirfry: 'wok', 'stir-fry': 'wok',
+  bowl: 'salad', sandwich: 'wrap', bun: 'wrap', taco: 'wrap', pancake: 'eggs', risotto: 'rice', paella: 'rice', roasts: 'roast', soups: 'soup',
+};
 const SECTIONS = [
   ['veg', 'Fruit & veg'], ['herbs', 'Fresh herbs'], ['meat', 'Meat'], ['fish', 'Fish & seafood'],
   ['dairy', 'Dairy & eggs'], ['chilled', 'Chilled & deli'], ['bakery', 'Bakery'], ['frozen', 'Frozen'],
@@ -18,38 +41,108 @@ const SECTIONS = [
 ];
 const SECTION_LABEL = Object.fromEntries(SECTIONS);
 const PERISHABLE = new Set(['veg', 'meat', 'fish', 'dairy', 'chilled', 'bakery']);
-const KIT = { sv: 'Sous vide', pc: 'Pressure cooker', pm: 'Pasta machine', mg: 'Meat grinder', mx: 'Stand mixer', sr: 'Sushi roller' };
+const KIT = { sv: 'Sous vide', pc: 'Pressure cooker', sc: 'Slow cooker', pm: 'Pasta machine', mg: 'Meat grinder', mx: 'Stand mixer', sr: 'Sushi roller' };
+/* How it's cooked — for the kitchen-kit filter. Derived per dish (see methodsOf). */
+const METHODS = { hob: 'Hob only', oven: 'Oven', cold: 'Cold / no-cook', sv: 'Sous vide', pc: 'Pressure cooker', sc: 'Slow cooker', mx: 'Stand mixer', pm: 'Pasta machine', mg: 'Meat grinder', sr: 'Sushi roller' };
+const PROTEINS = { veg: 'Veg-led', fish: 'Fish & seafood', chicken: 'Chicken & turkey', duck: 'Duck', pork: 'Pork', beef: 'Beef & veal', lamb: 'Lamb & goat', game: 'Game' };
 const SEASONS = { spr: [3, 4, 5], sum: [6, 7, 8], aut: [9, 10, 11], win: [12, 1, 2] };
 const SEASON_LABEL = { spr: 'spring', sum: 'summer', aut: 'autumn', win: 'winter', all: 'all year' };
 const EFFORT = { 1: 'Quick', 2: 'An evening', 3: 'Project' };
 
-/* Things you can make yourself instead of buying. per = amount one batch of `uses` makes. */
+/* Things you can make yourself instead of buying.
+   item: [makes, per batch, raw ingredients, lead days before eating, keeps (days), to-do wording]
+   Group lead/keep/task are the defaults for its items. */
 const HOMEMADE = [
-  { id: 'pasta', label: 'Fresh egg pasta', def: true, items: [['fresh egg pasta', 125, '00 flour 100, eggs 1']] },
-  { id: 'ramen', label: 'Ramen noodles', def: true, items: [['fresh ramen noodles', 130, 'strong white flour 100, bicarbonate of soda']] },
-  { id: 'udon', label: 'Udon noodles', def: false, items: [['udon noodles', 200, 'plain flour 120']] },
-  { id: 'tofu', label: 'Tofu (from dried soybeans)', def: true, items: [['tofu', 400, 'dried soybeans 170, nigari'], ['silken tofu', 300, 'dried soybeans 110, nigari']] },
-  { id: 'stock', label: 'Chicken stock (from carcasses)', def: true, items: [['chicken stock', 1500, 'chicken carcass 1, onion 1, carrot 1, celery 1, bay leaves']] },
-  { id: 'bread', label: 'Bread: sourdough, pitta, naan, baguette', def: true, items: [['sourdough bread', 800, 'strong white flour 500'], ['pitta', 6, 'plain flour 400, dried yeast'], ['naan', 2, 'plain flour 160, greek yogurt 60, dried yeast'], ['baguette', 1, 'strong white flour 150, dried yeast']] },
-  { id: 'hummus', label: 'Hummus', def: true, items: [['hummus', 400, 'dried chickpeas 150, tahini, lemon 1, garlic 1']] },
-  { id: 'wrappers', label: 'Dumpling wrappers', def: false, items: [['dumpling wrappers', 30, 'plain flour 200']] },
-  { id: 'mince', label: 'Grind my own mince', def: false, items: [['beef mince', 100, 'beef chuck 105'], ['pork mince', 100, 'pork shoulder 105'], ['lamb mince', 100, 'lamb shoulder 110']] },
+  { id: 'stock', label: 'Chicken stock (from carcasses)', def: true, freeze: true, lead: 1, keep: 4, task: 'Make chicken stock',
+    items: [['chicken stock', 1500, 'chicken carcass 1, onion 1, carrot 1, celery 1, bay leaves']] },
+  { id: 'beefstock', label: 'Beef stock (from roasted bones)', def: true, freeze: true, lead: 1, keep: 4, task: 'Roast bones and make beef stock (pressure cooker 2h, or a long simmer)',
+    items: [['beef stock', 1500, 'beef bones 1000, onion 1, carrot 1, celery 1, tomato purée, bay leaves']] },
+  { id: 'fishstock', label: 'Fish stock (from frames)', def: true, freeze: true, lead: 1, keep: 2, task: 'Make fish stock from the frames (30 min, don\'t boil)',
+    items: [['fish stock', 1000, 'fish frame 2, onion 0.5, celery 1, fennel 0.3, white wine 100, bay leaves']] },
+  { id: 'pasta', label: 'Fresh egg pasta', def: true, lead: 0, keep: 2, task: 'Make egg pasta dough',
+    items: [['fresh egg pasta', 125, '00 flour 100, eggs 1']] },
+  { id: 'ramen', label: 'Ramen noodles', def: true, lead: 1, keep: 3, task: 'Make ramen noodles (rest overnight)',
+    items: [['fresh ramen noodles', 130, 'strong white flour 100, bicarbonate of soda']] },
+  { id: 'udon', label: 'Udon noodles', def: false, lead: 0, keep: 1, task: 'Make udon dough (rest 2h)',
+    items: [['udon noodles', 200, 'plain flour 120']] },
+  { id: 'tofu', label: 'Tofu (from dried soybeans)', def: true, lead: 1, keep: 4, task: 'Make tofu',
+    items: [['tofu', 400, 'dried soybeans 170, nigari'], ['silken tofu', 300, 'dried soybeans 110, nigari']] },
+  { id: 'bread', label: 'Bread: sourdough, pitta, naan, baguette', def: true, lead: 0, keep: 3, task: 'Bake',
+    items: [['sourdough bread', 800, 'strong white flour 500', 1, 4, 'Feed the starter and mix the sourdough (bake tomorrow)'], ['pitta', 6, 'plain flour 400, dried yeast', 0, 2, 'Make pitta'],
+      ['naan', 2, 'plain flour 160, greek yogurt 60, dried yeast', 0, 1, 'Make naan dough'], ['baguette', 1, 'strong white flour 150, dried yeast', 1, 1, 'Make a poolish for baguettes (bake tomorrow)']] },
+  { id: 'hummus', label: 'Hummus', def: true, lead: 1, keep: 4, task: 'Cook chickpeas and make hummus',
+    items: [['hummus', 400, 'dried chickpeas 150, tahini, lemon 1, garlic 1']] },
+  { id: 'tortillas', label: 'Corn tortillas (masa harina)', def: false, lead: 0, keep: 1, task: 'Press tortillas',
+    items: [['corn tortillas', 12, 'masa harina 300']] },
+  { id: 'wrappers', label: 'Dumpling wrappers', def: false, lead: 0, keep: 1, task: 'Make dumpling wrappers',
+    items: [['dumpling wrappers', 30, 'plain flour 200']] },
+  { id: 'mince', label: 'Grind my own mince', def: false, lead: 0, keep: 1, task: 'Grind mince',
+    items: [['beef mince', 100, 'beef chuck 105'], ['pork mince', 100, 'pork shoulder 105'], ['lamb mince', 100, 'lamb shoulder 110']] },
 ];
 
-/* Whole-bird butchery: legs/thighs/breasts are bought as whole birds, leaving a carcass. */
+/* Whole animals: cuts are bought as the whole thing and broken down at home, leaving bones for stock.
+   parts: [label, pieces per animal, [[cut, amount per piece], …], spare cut] */
 const WHOLES = [
-  { id: 'chicken', label: 'Buy whole chickens and joint them', def: true, whole: 'whole chicken',
-    leg: [['chicken legs', 1], ['chicken thighs', 180]], breast: [['chicken breast', 170]],
-    yields: [['chicken carcass', 1]], spareLeg: ['chicken legs', 1], spareBreast: ['chicken breast', 170] },
-  { id: 'duck', label: 'Buy whole ducks and joint them', def: false, whole: 'whole duck',
-    leg: [['duck legs', 1]], breast: [['duck breast', 1]],
-    yields: [['duck carcass', 1], ['duck fat', 150]], spareLeg: ['duck legs', 1], spareBreast: ['duck breast', 1] },
+  { id: 'chicken', label: 'Whole chickens, jointed at home', def: true, whole: 'whole chicken', noun: 'chicken', verb: 'Joint',
+    parts: [['legs', 2, [['chicken legs', 1], ['chicken thighs', 180]], ['chicken legs', 1]], ['breasts', 2, [['chicken breast', 170]], ['chicken breast', 170]]],
+    yields: [['chicken carcass', 1]], bones: 'carcass' },
+  { id: 'duck', label: 'Whole ducks, jointed at home', def: true, whole: 'whole duck', noun: 'duck', verb: 'Joint',
+    parts: [['legs', 2, [['duck legs', 1]], ['duck legs', 1]], ['breasts', 2, [['duck breast', 1]], ['duck breast', 1]]],
+    yields: [['duck carcass', 1], ['duck fat', 150]], bones: 'carcass' },
+  { id: 'fish', label: 'Whole white fish, filleted at home', def: true, whole: 'whole fish', noun: 'fish', verb: 'Fillet',
+    parts: [['fillets', 2, [['white fish fillet', 110]], ['white fish fillet', 110]]],
+    yields: [['fish frame', 1]], bones: 'frame' },
 ];
 
 const SIMILAR = {
   'chicken legs': ['chicken thighs'], 'chicken thighs': ['chicken legs'], 'cooked chicken': ['chicken thighs', 'chicken legs'],
   'cooked lamb': ['lamb mince', 'diced lamb'], 'cooked duck': ['duck legs'], 'duck legs': ['cooked duck'],
+  'duck carcass': ['chicken carcass'], 'fish frame': ['fish stock'],
 };
+
+/* Things to soak ahead: days before the cook. */
+const SOAK = { 'dried chickpeas': 1, 'dried haricot beans': 1, 'dried fava beans': 1, 'dried soybeans': 1, 'urad dal': 1, 'glutinous rice': 1, 'salt cod': 2 };
+
+// ---------------------------------------------------------------- protein & method tags
+const NOT_PROTEIN = /stock|carcass|bones|frame|dashi|fish sauce|anchov|shrimp paste|dried shrimp|bonito|katsuobushi|oyster sauce|fat|dripping|gelatin|squid ink/;
+const PROTEIN_RE = [
+  ['duck', /duck|goose/], ['chicken', /chicken|turkey|poussin|guinea fowl/],
+  ['game', /venison|rabbit|pheasant|partridge|pigeon|grouse|wild boar|hare/],
+  ['lamb', /lamb|mutton|goat|hogget/],
+  ['beef', /beef|veal|steak|oxtail|brisket|bresaola|short ribs|sirloin|ribeye/],
+  ['pork', /pork|bacon|pancetta|ham\b|ham hock|chorizo|sausage|guanciale|prosciutto|serrano|speck|nduja|morcilla|gammon|bratwurst|kielbasa|knuckle|trotters|char siu/],
+];
+function proteinsOf(d) {
+  const out = new Set();
+  for (const it of d.items) {
+    const ing = ING.get(it.key);
+    if (!ing || NOT_PROTEIN.test(it.key)) continue;
+    if (ing.section === 'fish' || it.key === 'tinned tuna') { out.add('fish'); continue; }
+    if (!['meat', 'chilled', 'frozen'].includes(ing.section)) continue;
+    for (const [p, re] of PROTEIN_RE) if (re.test(it.key)) { out.add(p); break; }
+  }
+  if (!out.size) out.add('veg');
+  return out;
+}
+const OVEN_NAME = /roast|baked|\bbake|lasagn|gratin|moussaka|pastitsio|\bpie\b|tart|cannelloni|confit|papillote|pizza|flammkuchen|focaccia|tray ?bake|kleftiko|cassoulet|parmigiana|b[oö]rek|pastilla|pide|lahmacun|manakish|calzone|khachapuri|wellington|en croute|clay ?pot|tian|dauphinois|enchilada|empanada|pastel|bobotie|strudel|quiche|galette|hasselback/;
+const SV_CUT = /steak|sirloin|beef fillet|duck breast|chicken breast|pork tenderloin|pork loin|lamb chops|salmon fillet|pork belly|short ribs|char siu/;
+const TOUGH = /ham hock|oxtail|beef shin|short ribs|lamb shank|beef chuck|pork knuckle|goat|pork shoulder|lamb shoulder|veal shin|pork trotters|diced lamb|venison|rabbit|split peas|dried chickpeas|dried haricot|dried fava|dried soybeans|beef bones|pork bones|lamb neck/;
+function methodsOf(d, kitTokens) {
+  const m = new Set(kitTokens.filter(k => METHODS[k] && k !== 'hob' && k !== 'oven'));
+  const keys = d.items.map(i => i.key).join(' | ');
+  const name = norm(d.name);
+  const cold = kitTokens.includes('cold');
+  const oven = !cold && (kitTokens.includes('ov') || kitTokens.includes('oven') || d.cats.some(c => c === 'roast' || c === 'pie' || c === 'pizza') || OVEN_NAME.test(name));
+  if (cold) m.add('cold');
+  if (oven) m.add('oven');
+  if (!cold && !oven) m.add('hob');
+  if (!cold && SV_CUT.test(keys) && !d.cats.some(c => ['stew', 'wok', 'fried', 'dumpling', 'pie', 'rice'].includes(c))) m.add('sv');
+  if (!cold && TOUGH.test(keys) && d.cats.some(c => ['stew', 'soup', 'roast', 'main', 'feast', 'rice'].includes(c))) { m.add('pc'); m.add('sc'); }
+  if (d.cats.includes('pizza') && !/pancake|crepe|galette/.test(name)) m.add('mx');
+  if (/fresh egg pasta|fresh ramen noodles/.test(keys)) m.add('pm');
+  if (/sushi rice/.test(keys) && /maki|roll|futomaki|uramaki/.test(name)) m.add('sr');
+  return m;
+}
 
 // ---------------------------------------------------------------- utils
 function norm(s) {
@@ -211,14 +304,18 @@ function buildDish(o) {
   if (!d.seasonList.length) d.seasonList = ['all'];
   d.allYear = d.seasonList.includes('all');
   d.months = new Set(d.allYear ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] : d.seasonList.flatMap(s => SEASONS[s]));
-  d.kitList = String(o.kit || '').split(/\s+/).filter(k => KIT[k]);
+  const kitTokens = String(o.kit || '').split(/\s+/).filter(Boolean);
+  d.kitList = kitTokens.filter(k => KIT[k]);
   d.effort = Math.min(3, Math.max(1, +o.effort || 2));
   d.note = o.note || '';
   d.items = parseItems(o.ings || '');
   d.makes = parseMakes(o.makes || '');
   d.uses = new Set();
   for (const it of d.items) addUses(it.key, d.uses, 0);
-  d.text = norm([o.name, CUISINES[d.cuisine], ...d.items.map(i => i.key + ' ' + (i.as || '')), ...d.cats.map(c => CATS[c])].join(' '));
+  d.region = CUISINE_REGION[d.cuisine];
+  d.proteins = proteinsOf(d);
+  d.methods = methodsOf(d, kitTokens);
+  d.text = norm([o.name, CUISINES[d.cuisine], REGION_LABEL[d.region] || '', ...d.items.map(i => i.key + ' ' + (i.as || '')), ...d.cats.map(c => CATS[c])].join(' '));
   return d;
 }
 function fromRaw(a) {
@@ -236,13 +333,14 @@ function removeDish(id) { DISH.delete(id); DISHES = [...DISH.values()]; }
 
 function init(ingTxt, rawDishes) {
   loadIngredients(ingTxt);
-  HM = HOMEMADE.map(h => ({ ...h, items: h.items.map(([k, per, uses]) => ({ key: ensureIng(k).name, per, uses: parseItems(uses) })) }));
+  HM = HOMEMADE.map(h => ({ ...h, items: h.items.map(([k, per, uses, lead, keep, task]) => ({
+    key: ensureIng(k).name, per, uses: parseItems(uses), lead: lead ?? h.lead ?? 0, keep: keep ?? h.keep ?? 2, freeze: !!h.freeze, task: task || h.task || 'Make ' + k })) }));
   for (const a of rawDishes) addDish(fromRaw(a));
 }
 
 // ---------------------------------------------------------------- formatting
 function plural(w, n) {
-  if (n === 1 || !w) return w;
+  if (n === 1 || !w || /fish$/.test(w)) return w;
   if (/(x|ch|sh|s)$/.test(w)) return w + 'es';
   return w + 's';
 }
@@ -292,14 +390,19 @@ function compute(plan, cfg) {
   const wholesOn = cfg.wholes || {};
   const pantry = cfg.pantry || {};
   const need = new Map(), prod = new Map();
-  const N = k => { let n = need.get(k); if (!n) { n = { key: k, qty: 0, some: false, dishes: new Set(), as: new Set() }; need.set(k, n); } return n; };
-  const add = (k, q, dishes, as) => {
+  const N = k => { let n = need.get(k); if (!n) { n = { key: k, qty: 0, some: false, dishes: new Set(), as: new Set(), days: new Set(), byDay: new Map() }; need.set(k, n); } return n; };
+  const add = (k, q, dishes, as, days, perDay) => {
     const n = N(k);
     if (q == null) n.some = true; else n.qty += q;
     for (const d of dishes) n.dishes.add(d);
     if (as) n.as.add(as);
+    for (const d of days || []) n.days.add(d);
+    if (perDay) for (const [d, v] of perDay) n.byDay.set(d, (n.byDay.get(d) || 0) + v);
   };
-  const addProd = (k, q, from) => { let p = prod.get(k); if (!p) { p = { key: k, qty: 0, from: new Set() }; prod.set(k, p); } p.qty += q; p.from.add(from); };
+  const addProd = (k, q, from, day) => {
+    let p = prod.get(k); if (!p) { p = { key: k, qty: 0, from: new Set(), day: Infinity }; prod.set(k, p); }
+    p.qty += q; p.from.add(from); p.day = Math.min(p.day, day ?? Infinity);
+  };
   const covered = [], homemade = [], wholes = [], fallbacks = [], spares = [];
   const cooks = [];
 
@@ -312,9 +415,9 @@ function compute(plan, cfg) {
     for (const it of d.items) {
       let q = it.qty == null ? null : (it.fixed ? it.qty : it.qty * por);
       if (q != null && it.min) { q = Math.max(q, it.min); if (ING.get(it.key).unit === 'pc') q = Math.ceil(q - 1e-9); }
-      add(it.key, q, [d.name], it.as);
+      add(it.key, q, [d.name], it.as, [i], [[i, q == null ? 0 : q]]);
     }
-    for (const m of d.makes) { const q = m.base - (m.per || 0) * por; if (q > 0) addProd(m.key, q, d.name); }
+    for (const m of d.makes) { const q = m.base - (m.per || 0) * por; if (q > 0) addProd(m.key, q, d.name, i); }
   });
 
   const net = () => {
@@ -338,9 +441,9 @@ function compute(plan, cfg) {
           if (!n) continue;
           need.delete(hi.key); changed = true;
           const qty = n.qty > 0 ? n.qty : hi.per;
-          homemade.push({ key: hi.key, label: h.label, qty: n.qty > 0 ? n.qty : null, dishes: [...n.dishes] });
+          homemade.push({ key: hi.key, label: h.label, qty: n.qty > 0 ? n.qty : null, dishes: [...n.dishes], days: [...n.days], byDay: n.byDay, hi });
           const sc = qty / hi.per;
-          for (const u of hi.uses) add(u.key, u.qty == null ? null : u.qty * sc, n.dishes, null);
+          for (const u of hi.uses) add(u.key, u.qty == null ? null : u.qty * sc, n.dishes, null, n.days);
         }
       }
       if (!changed) break;
@@ -351,29 +454,43 @@ function compute(plan, cfg) {
       const ing = ING.get(k);
       if (!ing || !ing.fallback || (skip && skip.has(k))) continue;
       need.delete(k);
+      // a small shortfall on bones you already have: stretch the stock rather than buy more
+      const have = prod.get(k);
+      if (have && have.from.size && n.qty > 0 && n.qty < 0.4 * ing.fallback.per) { covered.push({ key: k, qty: null, from: [...have.from], dishes: [...n.dishes], stretch: true }); continue; }
       const qty = n.qty > 0 ? n.qty : ing.fallback.per;
       fallbacks.push({ key: k, qty: n.qty, dishes: [...n.dishes], text: ing.fallback.text });
       const sc = qty / ing.fallback.per;
-      for (const u of ing.fallback.uses) add(u.key, u.qty == null ? null : u.qty * sc, n.dishes, null);
+      for (const u of ing.fallback.uses) add(u.key, u.qty == null ? null : u.qty * sc, n.dishes, null, n.days);
     }
   };
   const doWholes = () => {
     for (const w of WHOLES) {
       if (!wholesOn[w.id]) continue;
-      let legs = 0, br = 0; const dishes = new Set(), restore = [];
-      for (const [k, div] of w.leg) { const n = need.get(k); if (n && n.qty > 0) { legs += n.qty / div; n.dishes.forEach(x => dishes.add(x)); restore.push(n); need.delete(k); } }
-      for (const [k, div] of w.breast) { const n = need.get(k); if (n && n.qty > 0) { br += n.qty / div; n.dishes.forEach(x => dishes.add(x)); restore.push(n); need.delete(k); } }
-      if (legs + br < 0.95) { // not worth a whole bird: put the cuts back
-        restore.forEach(r => need.set(r.key, r));
-        continue;
+      const dishes = new Set(), days = new Set(), restore = [], parts = [];
+      let pieces = 0;
+      for (const [label, per, cuts, spare] of w.parts) {
+        let used = 0; const pd = new Set();
+        for (const [k, div] of cuts) {
+          const n = need.get(k);
+          if (!n || n.qty <= 0) continue;
+          used += n.qty / div; n.dishes.forEach(x => { dishes.add(x); pd.add(x); }); n.days.forEach(x => days.add(x));
+          restore.push(n); need.delete(k);
+        }
+        pieces += used;
+        parts.push({ label, per, used, spare, dishes: [...pd] });
       }
-      const cnt = Math.max(1, Math.ceil(legs / 2 - 0.1), Math.ceil(br / 2 - 0.1));
-      add(w.whole, cnt, dishes, null);
-      for (const [k, q] of w.yields) addProd(k, q * cnt, `jointing ${cnt} whole ${plural(w.id, cnt)}`);
-      const spLeg = Math.floor(2 * cnt - legs + 0.2), spBr = Math.floor(2 * cnt - br + 0.2);
-      wholes.push({ id: w.id, whole: w.whole, n: cnt, legs: round(legs, 1), breasts: round(br, 1), spareLegs: spLeg, spareBreasts: spBr, dishes: [...dishes] });
-      if (spLeg > 0) spares.push({ key: w.spareLeg[0], qty: spLeg * w.spareLeg[1], from: `whole ${w.id}` });
-      if (spBr > 0) spares.push({ key: w.spareBreast[0], qty: spBr * w.spareBreast[1], from: `whole ${w.id}` });
+      if (pieces < 0.95) { restore.forEach(r => need.set(r.key, r)); continue; } // not worth a whole one
+      const cnt = Math.max(1, ...parts.map(p => Math.ceil(p.used / p.per - 0.1)));
+      add(w.whole, cnt, dishes, null, days);
+      const first = Math.min(...days);
+      for (const [k, q] of w.yields) addProd(k, q * cnt, `${w.verb.toLowerCase()}ing ${cnt} ${plural(w.whole, cnt)}`, first);
+      const out = { id: w.id, label: w.label, whole: w.whole, noun: w.noun, verb: w.verb, bones: w.bones, n: cnt, dishes: [...dishes], days: [...days].sort((a, b) => a - b), parts: [] };
+      for (const p of parts) {
+        const sp = Math.floor(p.per * cnt - p.used + 0.2);
+        out.parts.push({ label: p.label, used: round(p.used, 1), spare: sp, dishes: p.dishes });
+        if (sp > 0) spares.push({ key: p.spare[0], qty: sp * p.spare[1], from: `whole ${w.noun}` });
+      }
+      wholes.push(out);
     }
   };
   const wholeProducts = new Set(WHOLES.filter(w => wholesOn[w.id]).flatMap(w => w.yields.map(y => y[0])));
@@ -422,7 +539,85 @@ function compute(plan, cfg) {
   for (const [k, p] of prod) if (p.qty > 1e-6) for (const f of p.from) addLeft(k, p.qty / p.from.size, 'made', f);
   for (const s of spares) addLeft(s.key, s.qty, 'whole', s.from);
 
-  return { rows, cupboard, covered, homemade, wholes, fallbacks, left: [...left.values()].map(l => ({ ...l, from: [...l.from] })), cooks };
+  const tasks = prepTasks(cooks, homemade, wholes, prod);
+  return { rows, cupboard, covered, homemade, wholes, fallbacks, tasks, left: [...left.values()].map(l => ({ ...l, from: [...l.from] })), cooks };
+}
+
+// ---------------------------------------------------------------- to-do list
+/* How many days ahead a dish's prep note wants doing. null = not a prep instruction. */
+function noteLead(note) {
+  const n = norm(note);
+  if (/(\b2|two)\s*(-|to)?\s*(3|three)?\s*days|48 ?h/.test(n)) return 2;
+  if (/(\b3|three)\s*(-|to)?\s*(5|five)?\s*days|a week|several days/.test(n)) return 3;
+  if (/overnight|day before|night before|day ahead|the day ahead|24 ?h|previous day|a day in advance|night ahead/.test(n)) return 1;
+  if (/\b\d+ ?(h|hr|hrs|hours?)\b|hours ahead|in the morning|that morning|marinate|brine|cure|rest the dough|prove/.test(n)) return 0;
+  return null;
+}
+function qtyText(key, q) {
+  const ing = ING.get(key);
+  if (!ing || q == null || q <= 0) return '';
+  return ing.unit === 'pc' ? '× ' + round(q, 1) : fmtQty(q, ing.unit);
+}
+function prepTasks(cooks, homemade, wholes, prod) {
+  const tasks = [];
+  const T = (day, kind, id, text, forList) => tasks.push({ day, kind, id, text, for: uniq(forList || []) });
+  const dishOn = new Map(); for (const c of cooks) dishOn.set(c.i, c.d.name);
+
+  // soaks for dishes
+  for (const c of cooks) for (const it of c.d.items) if (SOAK[it.key]) {
+    const q = it.qty == null ? null : (it.fixed ? it.qty : it.qty * c.por);
+    T(c.i - SOAK[it.key], 'soak', `soak|${it.key}|${c.d.id}|${c.i}`, `Soak ${it.key}${q ? ' (' + qtyText(it.key, q) + ')' : ''}${SOAK[it.key] > 1 ? ', changing the water' : ' overnight'}`, [c.d.name]);
+  }
+
+  // homemade batches: one batch per keep-window
+  const batchDays = new Map(); // ingredient made -> earliest batch day
+  for (const h of homemade) {
+    const hi = h.hi;
+    const days = [...(h.byDay && h.byDay.size ? h.byDay.keys() : h.days)].sort((a, b) => a - b);
+    if (!days.length) continue;
+    // a by-product it relies on (carcass, frame) — not before it exists
+    const avail = Math.max(-Infinity, ...hi.uses.map(u => prod.get(u.key)).filter(p => p && isFinite(p.day) && !/^(joint|fillet)/.test([...p.from][0] || '')).map(p => p.day));
+    let k = 0;
+    while (k < days.length) {
+      let day = days[k] - hi.lead;
+      let note = '';
+      if (isFinite(avail) && avail > day) { if (avail <= days[k]) day = avail; else note = ' (the bones come later in the week, so use some from the freezer)'; }
+      const batch = [];
+      // stock freezes: one batch for the week, freeze what's for later
+      while (k < days.length && (hi.freeze || days[k] <= day + hi.keep)) batch.push(days[k++]);
+      if (hi.freeze && batch.some(d => d > day + hi.keep)) note += '; freeze what\'s for later in the week';
+      if (!batch.length) batch.push(days[k++]);
+      const q = batch.reduce((a, d) => a + (h.byDay.get(d) || 0), 0);
+      const forList = batch.map(d => dishOn.get(d)).filter(Boolean);
+      const amt = !q ? '' : q < hi.per * 0.6 ? ` — one batch (you need ${qtyText(h.key, q)})` : ' — ' + qtyText(h.key, q);
+      T(day, 'make', `make|${h.key}|${batch[0]}`, `${hi.task}${amt}${note}`, forList);
+      if (!batchDays.has(h.key) || day < batchDays.get(h.key)) batchDays.set(h.key, day);
+      for (const u of hi.uses) if (SOAK[u.key]) T(day - SOAK[u.key], 'soak', `soak|${u.key}|${h.key}|${batch[0]}`, `Soak ${u.key} for the ${h.key}`, forList);
+    }
+  }
+
+  // breaking down whole animals: on the first day a cut or its bones are needed
+  for (const w of wholes) {
+    const yields = (WHOLES.find(x => x.id === w.id) || { yields: [] }).yields.map(y => y[0]);
+    const stockDays = homemade.filter(h => h.hi.uses.some(u => yields.includes(u.key))).map(h => batchDays.get(h.key)).filter(d => d != null);
+    const day = Math.min(w.days[0] ?? 0, ...stockDays);
+    const cuts = w.parts.filter(p => p.used > 0).map(p => `${p.label} for ${p.dishes.join(', ')}`);
+    const spare = w.parts.filter(p => p.spare > 0).map(p => `${p.spare} spare ${p.label.replace(/s$/, p.spare > 1 ? 's' : '')}`);
+    const bones = stockDays.length ? `${w.bones}${w.n > 1 ? 's' : ''} for stock` : `freeze the ${w.bones}${w.n > 1 ? 's' : ''} for stock`;
+    const later = w.days.filter(d => d - day >= 2).length ? '; freeze or wrap what you need later in the week' : '';
+    T(day, 'joint', `joint|${w.id}|${day}`, `${w.verb} ${w.n} ${plural(w.whole, w.n)}: ${cuts.join('; ')}${spare.length ? '; ' + spare.join(', ') : ''}; ${bones}${later}`, w.dishes);
+  }
+
+  // dishes' own prep-ahead notes
+  for (const c of cooks) {
+    if (!c.d.note) continue;
+    const lead = noteLead(c.d.note);
+    if (lead == null) continue;
+    T(c.i - lead, 'note', `note|${c.d.id}|${c.i}`, `${c.d.name}: ${c.d.note}`, [c.d.name]);
+  }
+
+  const ORDER = { soak: 0, joint: 1, make: 2, note: 3 };
+  return tasks.sort((a, b) => a.day - b.day || ORDER[a.kind] - ORDER[b.kind]);
 }
 
 // ---------------------------------------------------------------- leftovers between nights
@@ -484,7 +679,7 @@ function indirectUse(d, key) {
 }
 function ideasFor(key, ctx, n) {
   return dishesUsing(key).filter(d => !ctx.planIds.has(d.id))
-    .map(d => ({ d, s: scoreDish(d, ctx) + (d.items.some(i => i.key === key) ? 2 : 0) + Math.min(2.5, indirectUse(d, key) * 5) + (key.includes('carcass') && d.cats.includes('soup') ? 1 : 0) }))
+    .map(d => ({ d, s: scoreDish(d, ctx) + (d.items.some(i => i.key === key) ? 2 : 0) + Math.min(2.5, indirectUse(d, key) * 5) + (/carcass|frame/.test(key) && d.cats.includes('soup') ? 1 : 0) }))
     .sort((a, b) => b.s - a.s).slice(0, n || 3).map(x => x.d);
 }
 function seasonalProduce(month) {
@@ -493,6 +688,7 @@ function seasonalProduce(month) {
 }
 
 G.Core = {
+  REGIONS, REGION_LABEL, CUISINE_REGION, METHODS, PROTEINS, SOAK, noteLead,
   CUISINES, CUISINE_HUE, CATS, SECTIONS, SECTION_LABEL, KIT, SEASONS, SEASON_LABEL, EFFORT, HOMEMADE, WHOLES, PERISHABLE,
   ING, DISH, get DISHES() { return DISHES; },
   init, addDish, removeDish, buildDish, parseItems, lookup, ensureIng, norm, slug, cap, plural, round,
