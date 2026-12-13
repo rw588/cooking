@@ -321,3 +321,5 @@ dialog::backdrop { background: rgba(30, 20, 10, .4); backdrop-filter: blur(2px);
   .filter-row select { flex: none; }
   .filter-row .chips { flex-wrap: nowrap; }
 }
+.nudge .lo.fresh { background: var(--green-soft); color: var(--green); border-radius: 4px; padding: 0 .25rem; font-weight: 600; }
+.nudge .idea .uses { font-size: .78em; opacity: .7; margin-left: .25rem; }

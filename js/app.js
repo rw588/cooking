@@ -195,16 +195,18 @@ function leftoverPicks(i, n, exclude) {
     return { d, s, gain, used };
   }).filter(x => x.gain >= 0.5).sort((a, b) => b.s - a.s).slice(0, n);
 }
+/* After a pick: everything the plan so far leaves over (not just this dish), and dishes that use most of it. */
+const planSig = () => JSON.stringify(plan.days.map(d => [d.t, d.id || '', d.people || 0, d.extra || 0]));
 function makeNudge(id, before) {
-  const after = leftValue(computeNow());
-  const fresh = [...after.entries()].filter(([k, a]) => a.w >= 1 && (!before.has(k) || a.qty > before.get(k).qty + 1e-6)).map(([k]) => k);
-  if (!fresh.length) { ui.nudge = null; return; }
-  const ti = targetIndex();
-  const i = ti >= 0 ? ti : plan.days.length;
-  const picks = leftoverPicks(i, 3);
   const res = computeNow();
-  const items = res.left.filter(l => fresh.includes(l.key)).map(l => `${leftQtyText(l)} ${l.key}`);
-  ui.nudge = { from: C.DISH.get(id).name, items, picks: picks.map(p => ({ id: p.d.id, used: p.used })) };
+  const after = leftValue(res);
+  const items = res.left.filter(l => (after.get(l.key) || {}).w >= 1)
+    .map(l => ({ text: `${leftQtyText(l)} ${l.key}`, key: l.key, w: after.get(l.key).w, fresh: !before.has(l.key) || l.qty > before.get(l.key).qty + 1e-6 }))
+    .sort((a, b) => b.w - a.w || b.fresh - a.fresh);
+  if (!items.length) { ui.nudge = null; return; }
+  const ti = targetIndex();
+  const picks = leftoverPicks(ti >= 0 ? ti : plan.days.length, 3);
+  ui.nudge = { from: C.DISH.get(id).name, items, picks: picks.map(p => ({ id: p.d.id, used: p.used })), sig: planSig() };
 }
 function filterBoost(d) {
   let s = 0;
@@ -354,10 +356,15 @@ function renderResults() {
 function renderNudge() {
   const el = $('#nudge');
   const n = ui.nudge;
-  if (!n || !n.picks.length) { el.innerHTML = ''; el.hidden = true; return; }
+  if (!n || n.sig !== planSig()) { ui.nudge = null; el.innerHTML = ''; el.hidden = true; return; }
   el.hidden = false;
-  el.innerHTML = `<div class="nudge-t"><b>${esc(n.from)}</b> leaves ${esc(n.items.join(', '))}. These would use it up:</div>
-    <div class="ideas">${n.picks.map(p => { const d = C.DISH.get(p.id); return d ? `<button class="idea" data-act="add" data-id="${d.id}" title="Uses ${esc(p.used.join(', '))}">+ ${esc(d.name)}</button>` : ''; }).join('')}</div>
+  const MAX = 8;
+  const shown = n.items.slice(0, MAX).map(it => `<span class="lo ${it.fresh ? 'fresh' : ''}" ${it.fresh ? `title="new from ${esc(n.from)}"` : ''}>${esc(it.text)}</span>`).join(', ');
+  const more = n.items.length > MAX ? ` and ${n.items.length - MAX} more` : '';
+  el.innerHTML = `<div class="nudge-t">So far this week leaves ${shown}${more}. <span class="muted small">(highlighted: new from ${esc(n.from)})</span></div>
+    ${n.picks.length ? `<div class="nudge-t">These would use the most of it:</div>
+    <div class="ideas">${n.picks.map(p => { const d = C.DISH.get(p.id); return d ? `<button class="idea" data-act="add" data-id="${d.id}">+ ${esc(d.name)} <span class="uses">uses ${esc(p.used.join(', '))}</span></button>` : ''; }).join('')}</div>`
+    : `<div class="muted small">Nothing in the library uses these up well — try <button class="link" data-act="tab" data-tab="wild">Wildcard</button>.</div>`}
     <button class="x" data-act="nudge-close" aria-label="Dismiss">✕</button>`;
 }
 
