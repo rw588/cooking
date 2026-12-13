@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mise · dinner planner</title>
+<meta name="description" content="Plan a week of dinners from around the world and get a shopping list that uses up its own leftovers.">
+<meta name="theme-color" content="#f4efe6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1a1815" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='32' r='28' fill='%23c4553a'/><path d='M18 38h28c0 8-6 12-14 12s-14-4-14-12z' fill='%23f4efe6'/><path d='M26 14c-3 5 3 8 0 14M34 12c-3 5 3 9 0 16M42 14c-3 5 3 8 0 14' stroke='%23f4efe6' stroke-width='3' fill='none' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">mise</span><span class="tag">dinners, then the shopping</span></div>
+  <nav class="tabs" aria-label="Sections">
+    <button data-act="tab" data-tab="plan" class="on">Plan</button>
+    <button data-act="tab" data-tab="list">List <span id="listCount" class="pill"></span></button>
+    <button data-act="tab" data-tab="cupboard">Cupboard</button>
+    <button data-act="tab" data-tab="wild">Wildcard</button>
+    <button data-act="tab" data-tab="settings" aria-label="Settings">Settings</button>
+  </nav>
+</header>
+
+<main>
+  <section id="view-plan" class="view on">
+    <div class="pane-switch">
+      <button data-act="pane" data-pane="browse">Browse dishes</button>
+      <button data-act="pane" data-pane="week">My week <span id="weekCount" class="pill"></span></button>
+    </div>
+    <div class="planner" data-pane="browse">
+      <div class="browse">
+        <div class="searchbar">
+          <input id="q" type="search" placeholder="Search a dish, cuisine or ingredient: celeriac, laksa, duck…" autocomplete="off" aria-label="Search">
+          <select id="sort" aria-label="Sort">
+            <option value="best">Best for now</option>
+            <option value="quick">Quickest first</option>
+            <option value="az">A–Z</option>
+            <option value="random">Random</option>
+          </select>
+          <button class="iconbtn" data-act="shuffle" title="Shuffle">⤮</button>
+        </div>
+        <div id="catChips" class="chips"></div>
+        <div id="cuisChips" class="chips small"></div>
+        <div id="toggles" class="chips small"></div>
+        <div id="seasonStrip" class="season"></div>
+        <div id="resultsInfo" class="results-info"></div>
+        <div id="results" class="grid"></div>
+      </div>
+      <aside class="week" id="week" aria-label="This week's plan"></aside>
+    </div>
+  </section>
+  <section id="view-list" class="view"></section>
+  <section id="view-cupboard" class="view"></section>
+  <section id="view-wild" class="view"></section>
+  <section id="view-settings" class="view"></section>
+</main>
+
+<dialog id="dlg" aria-label="Dish"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="fileIn" accept=".json,application/json" hidden>
+
+<script src="js/data-ingredients.js"></script>
+<script src="js/data-dishes.js"></script>
+<script src="js/core.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
